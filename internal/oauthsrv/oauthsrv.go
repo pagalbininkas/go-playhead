@@ -103,12 +103,12 @@ func (s *Service) ResourceMetadataURL() string {
 // addresses together cannot do what one may not.
 const allKey = "*"
 
-// allow applies a limiter per caller (IPv6 by /64) and, times ten, overall.
-// perMinute allows rate sustained requests a minute per address, with burst.
+// perMinute returns a limiter that sustains rate requests a minute per address, with burst.
 func perMinute(rate, burst int, now func() time.Time) *ratelimit.Bucket {
 	return ratelimit.NewBucket(float64(rate)/60, burst, ratelimit.WithClock(now), ratelimit.WithMaxKeys(10_000))
 }
 
+// allow applies a limiter per caller (IPv6 by /64) and, times ten, overall.
 func allow(l *ratelimit.Bucket, ip string) bool {
 	if ok, _ := l.Allow(reqmeta.RateKey(ip)); !ok {
 		return false
