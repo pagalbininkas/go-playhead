@@ -2,11 +2,13 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/aurimasniekis/go-playhead/migrations"
 )
@@ -170,5 +172,45 @@ func TestBackfillPlayDurationsMigration(t *testing.T) {
 	db.Close()
 	if got := durations(); got != want {
 		t.Fatalf("after running it again: %q", got)
+	}
+}
+
+func TestTxRollsBackAfterPanic(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "playhead.db"), Migrations: migrations.Main()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	func() {
+		defer func() { _ = recover() }()
+		_ = db.Tx(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value,updated_at) VALUES ('panicked','1',0)`); err != nil {
+				t.Fatal(err)
+			}
+			panic("boom")
+		})
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- db.Tx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value,updated_at) VALUES ('after','1',0)`)
+			return err
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("write after panicking tx: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("write after panicking tx blocked: writer connection was not released")
+	}
+
+	var n int
+	if err := db.R.QueryRowContext(ctx, `SELECT count(*) FROM settings WHERE key='panicked'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("panicked tx was committed: %d %v", n, err)
 	}
 }

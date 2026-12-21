@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aurimasniekis/go-x/clock"
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 
-	"github.com/aurimasniekis/go-playhead/internal/platform/clock"
 	"github.com/aurimasniekis/go-playhead/internal/store"
 	"github.com/aurimasniekis/go-playhead/migrations"
 )

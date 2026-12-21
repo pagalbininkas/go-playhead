@@ -16,11 +16,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aurimasniekis/go-x/clock"
+
 	"github.com/aurimasniekis/go-playhead/internal/app"
 	"github.com/aurimasniekis/go-playhead/internal/audit"
 	"github.com/aurimasniekis/go-playhead/internal/auth"
 	"github.com/aurimasniekis/go-playhead/internal/config"
-	"github.com/aurimasniekis/go-playhead/internal/platform/clock"
 )
 
 // AdminPassword is the bootstrap administrator's password.

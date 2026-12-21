@@ -26,7 +26,7 @@ PlayHead is built for one person running their own instance behind a reverse pro
 - **Secrets** (the Spotify refresh token) are sealed with a key that lives beside the database unless you supply
   one with `secrets.key`; whoever can read both can read the token. The database as a whole is not encrypted.
 - **Outbound requests to user-supplied addresses** (OAuth client metadata documents) go through one policy in
-  `internal/platform/netpolicy`. Spotify is reached only at the configured base URLs.
+  `github.com/aurimasniekis/go-x/netpolicy`. Spotify is reached only at the configured base URLs.
 - **The management listener** (`/metrics`, `/healthz`, `/readyz`) is unauthenticated. Keep it on loopback, as the
   container image does.
 - **Dependencies** are checked in CI with `govulncheck` and `pnpm audit`.

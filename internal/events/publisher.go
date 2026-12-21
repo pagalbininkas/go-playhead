@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aurimasniekis/go-pulse/pkg/pulse"
+	"github.com/aurimasniekis/go-x/backoff"
 
 	"github.com/aurimasniekis/go-playhead/internal/obs"
 	"github.com/aurimasniekis/go-playhead/internal/store"
@@ -129,10 +130,8 @@ func (p *Publisher) Drain(ctx context.Context) (int, error) {
 	return n, nil
 }
 
-func backoff(attempts int) time.Duration {
-	d := time.Second << min(attempts, 9) // 1s .. ~8.5min
-	return min(d, 5*time.Minute)
-}
+// retryPolicy waits 2s after the first failed publish, doubling up to 5m.
+var retryPolicy = backoff.Policy{Base: 2 * time.Second, Max: 5 * time.Minute}
 
 func (p *Publisher) retry(ctx context.Context, o outboxRow, cause error) {
 	msg := "publish failed"
@@ -145,7 +144,7 @@ func (p *Publisher) retry(ctx context.Context, o outboxRow, cause error) {
 		return
 	}
 	if _, err := p.DB.W.ExecContext(ctx, `UPDATE event_outbox SET attempts = ?, next_attempt = ?, last_error = ? WHERE seq = ?`,
-		attempts, p.Now().Add(backoff(attempts)).UnixMilli(), msg, o.seq); err != nil {
+		attempts, p.Now().Add(retryPolicy.Delay(attempts, nil)).UnixMilli(), msg, o.seq); err != nil {
 		p.Log.WarnContext(ctx, "events.retry_update_failed", "err", err)
 	}
 	p.count("retry")

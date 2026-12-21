@@ -10,11 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aurimasniekis/go-x/clock"
+
 	"github.com/aurimasniekis/go-playhead/internal/audit"
 	"github.com/aurimasniekis/go-playhead/internal/auth"
 	"github.com/aurimasniekis/go-playhead/internal/changes"
 	"github.com/aurimasniekis/go-playhead/internal/events"
-	"github.com/aurimasniekis/go-playhead/internal/platform/clock"
 	"github.com/aurimasniekis/go-playhead/internal/store"
 )
 

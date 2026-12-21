@@ -35,7 +35,7 @@
   permission.
 - **Secrets never leave the secret path**: not in logs, errors, events, metric labels, audit details, MCP
   responses or argv.
-- **Outbound requests to user-supplied addresses** go through `internal/platform/netpolicy`.
+- **Outbound requests to user-supplied addresses** go through `github.com/aurimasniekis/go-x/netpolicy`.
 - **Generated files are never edited by hand**: `api/openapi.yaml`, `web/src/lib/api/schema.gen.ts`,
   `playhead.example.yaml`, `.env.example`, `docs/reference/mcp-tools.md` and `docs/contracts/events.md`.
   Regenerate them with `make gen`, `make gen-config`, `go test ./internal/mcp -update` and

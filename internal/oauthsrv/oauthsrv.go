@@ -16,6 +16,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -24,12 +26,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aurimasniekis/go-x/netpolicy"
+	"github.com/aurimasniekis/go-x/ratelimit"
+
 	"github.com/aurimasniekis/go-playhead/internal/audit"
 	"github.com/aurimasniekis/go-playhead/internal/auth"
 	"github.com/aurimasniekis/go-playhead/internal/domain"
 	"github.com/aurimasniekis/go-playhead/internal/platform/ids"
-	"github.com/aurimasniekis/go-playhead/internal/platform/netpolicy"
-	"github.com/aurimasniekis/go-playhead/internal/platform/ratelimit"
 	"github.com/aurimasniekis/go-playhead/internal/platform/reqmeta"
 )
 
@@ -70,10 +73,10 @@ type Service struct {
 	Opts Options
 	Log  *slog.Logger
 
-	registerLimit *ratelimit.Limiter
-	authLimit     *ratelimit.Limiter
-	revokeLimit   *ratelimit.Limiter
-	tokenLimit    *ratelimit.Limiter
+	registerLimit *ratelimit.Bucket
+	authLimit     *ratelimit.Bucket
+	revokeLimit   *ratelimit.Bucket
+	tokenLimit    *ratelimit.Bucket
 	http          *http.Client
 }
 
@@ -83,10 +86,9 @@ func New(d domain.Deps, o Options, log *slog.Logger) *Service {
 	// A client metadata document is read from the exact address given: a
 	// redirect could make another site's document pass as this client's.
 	fetch := o.FetchPolicy.Client(5 * time.Second)
-	fetch.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Service{Deps: d, Opts: o, Log: log,
-		registerLimit: ratelimit.New(10, 10, d.Clock.Now), authLimit: ratelimit.New(30, 30, d.Clock.Now), tokenLimit: ratelimit.New(120, 60, d.Clock.Now),
-		revokeLimit: ratelimit.New(30, 30, d.Clock.Now), http: fetch}
+		registerLimit: perMinute(10, 10, d.Clock.Now), authLimit: perMinute(30, 30, d.Clock.Now), tokenLimit: perMinute(120, 60, d.Clock.Now),
+		revokeLimit: perMinute(30, 30, d.Clock.Now), http: fetch}
 }
 
 // Resource is the identifier of the protected resource: the MCP endpoint.
@@ -101,8 +103,13 @@ func (s *Service) ResourceMetadataURL() string {
 // addresses together cannot do what one may not.
 const allKey = "*"
 
+// perMinute returns a limiter that sustains rate requests a minute per address, with burst.
+func perMinute(rate, burst int, now func() time.Time) *ratelimit.Bucket {
+	return ratelimit.NewBucket(float64(rate)/60, burst, ratelimit.WithClock(now), ratelimit.WithMaxKeys(10_000))
+}
+
 // allow applies a limiter per caller (IPv6 by /64) and, times ten, overall.
-func allow(l *ratelimit.Limiter, ip string) bool {
+func allow(l *ratelimit.Bucket, ip string) bool {
 	if ok, _ := l.Allow(reqmeta.RateKey(ip)); !ok {
 		return false
 	}
@@ -437,13 +444,13 @@ func (s *Service) fetchMetadata(ctx context.Context, clientID string) (*Registra
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	f, err := s.Opts.FetchPolicy.Fetch(ctx, s.http, clientID, maxMetadataSize)
+	body, err := s.fetch(ctx, u)
 	if err != nil {
 		return nil, errors.New("it could not be fetched")
 	}
-	defer f.Body.Close()
+	defer body.Close()
 	var doc Registration
-	if err := json.NewDecoder(f.Body).Decode(&doc); err != nil {
+	if err := json.NewDecoder(body).Decode(&doc); err != nil {
 		return nil, errors.New("it is not JSON")
 	}
 	if doc.ClientID != clientID {
@@ -453,6 +460,33 @@ func (s *Service) fetchMetadata(ctx context.Context, clientID string) (*Registra
 		return nil, errors.New(e.Description)
 	}
 	return &doc, nil
+}
+
+// fetch GETs a client metadata document through the guarded client, which
+// checks every dialled address and follows no redirect. The returned body
+// fails once more than maxMetadataSize bytes are read.
+func (s *Service) fetch(ctx context.Context, u *url.URL) (io.ReadCloser, error) {
+	// An IPv6 zone names an interface-scoped destination.
+	if strings.Contains(u.Hostname(), "%") {
+		return nil, netpolicy.ErrBlockedAddress
+	}
+	if err := s.Opts.FetchPolicy.CheckURL(u); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "PlayHead/1")
+	resp, err := s.http.Do(req) //nolint:gosec // destination checked by the policy on every dial
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 || resp.ContentLength > maxMetadataSize {
+		resp.Body.Close()
+		return nil, fmt.Errorf("unusable response: HTTP %d, %d bytes", resp.StatusCode, resp.ContentLength)
+	}
+	return http.MaxBytesReader(nil, resp.Body, maxMetadataSize), nil
 }
 
 // ---------- authorization requests ----------

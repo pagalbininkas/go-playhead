@@ -14,9 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aurimasniekis/go-x/clock"
+	"github.com/aurimasniekis/go-x/ratelimit"
+
 	"github.com/aurimasniekis/go-playhead/internal/obs"
-	"github.com/aurimasniekis/go-playhead/internal/platform/clock"
-	"github.com/aurimasniekis/go-playhead/internal/platform/ratelimit"
 	"github.com/aurimasniekis/go-playhead/internal/store"
 )
 
@@ -45,8 +46,8 @@ type Service struct {
 	o       Options
 	log     *slog.Logger
 	metrics *obs.Metrics
-	acct    *ratelimit.Limiter
-	addr    *ratelimit.Limiter
+	acct    *ratelimit.Bucket
+	addr    *ratelimit.Bucket
 	oidc    *oidcClient
 	// userCreated runs inside the transaction that creates a user.
 	userCreated []func(ctx context.Context, tx *sql.Tx, now time.Time, u User) error
@@ -109,6 +110,18 @@ type ForbiddenError struct{ Message string }
 
 func (e ForbiddenError) Error() string { return e.Message }
 
+// maxRateKeys bounds the accounts and addresses each limiter remembers.
+const maxRateKeys = 10_000
+
+// newLimiter refills one attempt every interval, up to burst.
+func newLimiter(every time.Duration, burst int, clk clock.Clock) *ratelimit.Bucket {
+	rate := 0.0
+	if every > 0 {
+		rate = 1 / every.Seconds()
+	}
+	return ratelimit.NewBucket(rate, burst, ratelimit.WithClock(clk.Now), ratelimit.WithMaxKeys(maxRateKeys))
+}
+
 // New creates the service.
 func New(db *store.DB, clk clock.Clock, o Options, log *slog.Logger, m *obs.Metrics) *Service {
 	// RateLimit attempts per RateWindow per account (four times that per
@@ -120,8 +133,8 @@ func New(db *store.DB, clk clock.Clock, o Options, log *slog.Logger, m *obs.Metr
 	}
 	s := &Service{
 		db: db, clock: clk, o: o, log: log, metrics: m,
-		acct: ratelimit.NewEvery(window/time.Duration(limit), limit, clk.Now),
-		addr: ratelimit.NewEvery(window/time.Duration(limit*4), limit*4, clk.Now),
+		acct: newLimiter(window/time.Duration(limit), limit, clk),
+		addr: newLimiter(window/time.Duration(limit*4), limit*4, clk),
 	}
 	if o.OIDC != nil {
 		s.oidc = &oidcClient{o: *o.OIDC}
@@ -164,6 +177,14 @@ func randomToken(n int) string {
 }
 
 var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return b
+}
 
 func randomBase32(n int) string { return strings.ToLower(b32.EncodeToString(randomBytes(n))) }
 

@@ -8,23 +8,27 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+
+	"github.com/aurimasniekis/go-x/logger"
+	"github.com/aurimasniekis/go-x/redact"
 )
 
 // Redacted replaces secret-looking values.
-const Redacted = "[REDACTED]"
+const Redacted = redact.Redacted
 
+// sensitiveKeys are masked in log attributes, on top of redact's own.
 var sensitiveKeys = []string{
 	"token", "secret", "password", "passwd", "api_key", "apikey", "authorization",
 	"cookie", "credential", "private_key", "access_key", "refresh",
 }
 
 // secretPatterns match common credential formats that might slip into log
-// strings (error messages, URLs).
+// strings (error messages, URLs). A group named "secret" limits the mask.
 var secretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`),
 	regexp.MustCompile(`sk-(?:ant-|proj-|or-)?[A-Za-z0-9_-]{12,}`),
 	regexp.MustCompile(`(?i)bot[0-9]{5,}:[A-Za-z0-9_-]{20,}`),
-	regexp.MustCompile(`(?i)(api[_-]?key|token|secret|password)=([^&\s"']+)`),
+	regexp.MustCompile(`(?i)(?:api[_-]?key|token|secret|password)=(?P<secret>[^&\s"']+)`),
 	regexp.MustCompile(`(?:user|team)-[A-Za-z0-9]{20,}`),
 	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),
 	regexp.MustCompile(`xai-[A-Za-z0-9]{20,}`),
@@ -33,48 +37,39 @@ var secretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`),
 }
 
+// textRedactor applies secretPatterns alone. It also covers text that is
+// stored (audit details), so it does not follow redact's default rules.
+var textRedactor = redact.New(redact.WithoutDefaults(), redact.WithPatterns(secretPatterns...))
+
+// logRedactor is what log lines go through: PlayHead's patterns first, then
+// redact's defaults, so a default rule cannot split a secret before
+// PlayHead's pattern sees it.
+var logRedactor = redact.New(
+	redact.WithoutDefaults(), // added back below, after PlayHead's patterns
+	redact.WithKeys(append(redact.DefaultKeys(), sensitiveKeys...)...),
+	redact.WithKeySuffixes(redact.DefaultKeySuffixes()...),
+	redact.WithExactKeys(redact.DefaultExactKeys()...),
+	redact.WithPatterns(append(append([]*regexp.Regexp{}, secretPatterns...), redact.DefaultPatterns()...)...),
+	redact.WithTokenPrefixes(append(redact.DefaultTokenPrefixes(), "ph_", "pha_", "phr_")...),
+)
+
 // RedactString masks secret-looking substrings.
-func RedactString(s string) string {
-	for _, re := range secretPatterns {
-		s = re.ReplaceAllStringFunc(s, func(m string) string {
-			if i := strings.IndexByte(m, '='); i > 0 && re == secretPatterns[3] {
-				return m[:i+1] + Redacted
-			}
-			return Redacted
-		})
-	}
-	return s
-}
+func RedactString(s string) string { return textRedactor.Text(s) }
 
-func isSensitiveKey(k string) bool {
-	k = strings.ToLower(k)
-	for _, s := range sensitiveKeys {
-		if strings.Contains(k, s) {
-			return true
+// normalizeAttr runs after logRedactor.
+func normalizeAttr(_ []string, a slog.Attr) slog.Attr {
+	switch a.Value.Kind() {
+	case slog.KindTime:
+		if a.Key == slog.TimeKey {
+			return slog.Time(a.Key, a.Value.Time().UTC())
 		}
-	}
-	return false
-}
-
-// redactAttr is a slog ReplaceAttr function.
-func redactAttr(_ []string, a slog.Attr) slog.Attr {
-	if a.Key == slog.TimeKey && a.Value.Kind() == slog.KindTime {
-		return slog.Time(slog.TimeKey, a.Value.Time().UTC())
-	}
-	if isSensitiveKey(a.Key) && a.Value.Kind() != slog.KindGroup {
-		// Keys such as "token_count" are not secrets; allow numeric values.
-		switch a.Value.Kind() {
-		case slog.KindInt64, slog.KindUint64, slog.KindFloat64, slog.KindBool, slog.KindDuration:
-			return a
+		// redact keeps times visible under a sensitive key; PlayHead does not.
+		if logRedactor.IsSensitiveKey(a.Key) {
+			return slog.String(a.Key, Redacted)
 		}
-		return slog.String(a.Key, Redacted)
-	}
-	if a.Value.Kind() == slog.KindString {
-		return slog.String(a.Key, RedactString(a.Value.String()))
-	}
-	if a.Value.Kind() == slog.KindAny {
+	case slog.KindAny:
 		if err, ok := a.Value.Any().(error); ok {
-			return slog.String(a.Key, RedactString(err.Error()))
+			return slog.String(a.Key, err.Error())
 		}
 	}
 	return a
@@ -83,59 +78,41 @@ func redactAttr(_ []string, a slog.Attr) slog.Attr {
 // NewLogger creates a logger with stable field names and redaction. format is
 // "json" (default) or "text".
 func NewLogger(w io.Writer, level slog.Level, format string) *slog.Logger {
-	opts := &slog.HandlerOptions{Level: level, ReplaceAttr: redactAttr}
-	var h slog.Handler = slog.NewJSONHandler(w, opts)
-	if format == "text" {
-		h = slog.NewTextHandler(w, opts)
+	if format != "text" {
+		format = "json"
 	}
-	return slog.New(&contextHandler{Handler: h}).With("service", "playhead")
+	log, _, err := logger.New(w, logger.Config{Level: level.String(), Format: format},
+		logger.WithRedactor(logRedactor), logger.WithReplaceAttr(normalizeAttr), logger.WithService("playhead", ""))
+	if err != nil {
+		panic(err) // the level and format above are always valid
+	}
+	return log
 }
-
-type ctxKey int
-
-const (
-	requestIDKey ctxKey = iota + 1
-	jobKey
-)
 
 // WithJob marks ctx as belonging to one background job run. Background log
 // lines carry job and job_id where request lines carry request_id.
 func WithJob(ctx context.Context, job, jobID string) context.Context {
-	return context.WithValue(ctx, jobKey, [2]string{job, jobID})
+	return logger.WithAttrs(ctx, slog.String("job", job), slog.String("job_id", jobID))
 }
 
 // WithRequestID stores a request ID on the context.
 func WithRequestID(ctx context.Context, id string) context.Context {
-	return context.WithValue(ctx, requestIDKey, id)
+	if id == "" {
+		return ctx
+	}
+	return logger.WithAttrs(ctx, slog.String(requestIDKey, id))
 }
+
+const requestIDKey = "request_id"
 
 // RequestID returns the context request ID.
 func RequestID(ctx context.Context) string {
-	v, _ := ctx.Value(requestIDKey).(string)
-	return v
-}
-
-// contextHandler adds request_id from the context to every record.
-type contextHandler struct {
-	slog.Handler
-}
-
-func (h *contextHandler) Handle(ctx context.Context, r slog.Record) error {
-	if id := RequestID(ctx); id != "" {
-		r.AddAttrs(slog.String("request_id", id))
+	for _, a := range logger.Attrs(ctx) {
+		if a.Key == requestIDKey {
+			return a.Value.String()
+		}
 	}
-	if j, ok := ctx.Value(jobKey).([2]string); ok {
-		r.AddAttrs(slog.String("job", j[0]), slog.String("job_id", j[1]))
-	}
-	return h.Handler.Handle(ctx, r)
-}
-
-func (h *contextHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &contextHandler{Handler: h.Handler.WithAttrs(attrs)}
-}
-
-func (h *contextHandler) WithGroup(name string) slog.Handler {
-	return &contextHandler{Handler: h.Handler.WithGroup(name)}
+	return ""
 }
 
 // ParseLevel parses debug|info|warn|error.

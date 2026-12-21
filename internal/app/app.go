@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aurimasniekis/go-x/clock"
+	"github.com/aurimasniekis/go-x/netpolicy"
 	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
@@ -24,8 +26,6 @@ import (
 	"github.com/aurimasniekis/go-playhead/internal/events"
 	"github.com/aurimasniekis/go-playhead/internal/mcp"
 	"github.com/aurimasniekis/go-playhead/internal/obs"
-	"github.com/aurimasniekis/go-playhead/internal/platform/clock"
-	"github.com/aurimasniekis/go-playhead/internal/platform/netpolicy"
 	"github.com/aurimasniekis/go-playhead/internal/platform/reqmeta"
 	"github.com/aurimasniekis/go-playhead/internal/store"
 	"github.com/aurimasniekis/go-playhead/internal/webui"
@@ -42,7 +42,7 @@ type Options struct {
 	BreakGlassAdmin string
 	// FetchPolicy guards URL fetches made for users (OAuth client metadata
 	// documents). The zero value allows public destinations only; tests allow
-	// loopback through AllowedCIDRs.
+	// loopback through AllowPrefixes.
 	FetchPolicy netpolicy.Policy
 	// SpotifyHTTP replaces the HTTP client used for Spotify (tests).
 	SpotifyHTTP *http.Client

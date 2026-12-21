@@ -8,11 +8,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aurimasniekis/go-x/backoff"
+	"github.com/aurimasniekis/go-x/clock"
+
 	"github.com/aurimasniekis/go-playhead/internal/catalog"
-	"github.com/aurimasniekis/go-playhead/internal/platform/clock"
 	"github.com/aurimasniekis/go-playhead/internal/platform/ids"
 	"github.com/aurimasniekis/go-playhead/internal/spotify"
 )
+
+// errorBackoff is the wait after failed polls: 2s, doubling up to a minute.
+// The poller jitters it by ±20% on top, so the policy itself has none.
+var errorBackoff = backoff.Policy{Base: 2 * time.Second, Max: time.Minute}
 
 // Options configure a Poller.
 type Options struct {
@@ -234,10 +240,7 @@ func (p *Poller) Tick(ctx context.Context) time.Duration {
 		p.report("error")
 		p.Log.WarnContext(ctx, "tracker.poll_failed", "err", err.Error(), "failures", p.fails)
 		_ = p.Store.RecordPoll(ctx, now, "Spotify could not be reached or answered with an error")
-		d := 2 * time.Second << min(p.fails-1, 5)
-		if d > time.Minute {
-			d = time.Minute
-		}
+		d := errorBackoff.Delay(p.fails, nil)
 		j := 0.8 + 0.4*rand.Float64() //nolint:gosec // jitter
 		if p.Jitter != nil {
 			j = p.Jitter()
