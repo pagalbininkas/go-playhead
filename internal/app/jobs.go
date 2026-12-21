@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aurimasniekis/go-x/jobs"
+
 	"github.com/aurimasniekis/go-playhead/internal/obs"
 	"github.com/aurimasniekis/go-playhead/internal/platform/ids"
 )
@@ -31,21 +33,14 @@ func (a *App) startJobs(ctx context.Context) <-chan struct{} {
 		if j.Interval <= 0 {
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if j.RunAtStart {
-				a.runJob(ctx, j)
-			}
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-a.Clock.After(j.Interval):
-					a.runJob(ctx, j)
-				}
-			}
-		}()
+		opts := []jobs.PeriodicOption{jobs.PeriodicClock(a.Clock), jobs.OnPanic(a.jobPanicked)}
+		if j.RunAtStart {
+			opts = append(opts, jobs.RunImmediately())
+		}
+		wg.Go(func() {
+			// Only an invalid interval or function errors, and neither happens here.
+			_ = jobs.Periodic(ctx, j.Name, j.Interval, func(ctx context.Context) error { return a.runJob(ctx, j) }, opts...)
+		})
 	}
 	for _, run := range a.runners {
 		wg.Add(1)
@@ -70,7 +65,7 @@ func (a *App) RunJob(ctx context.Context, name string) error {
 }
 
 // runJob runs a job, logging and counting the outcome.
-func (a *App) runJob(ctx context.Context, j Job) {
+func (a *App) runJob(ctx context.Context, j Job) error {
 	ctx = obs.WithJob(ctx, j.Name, ids.New(ids.Job))
 	start := time.Now()
 	err := j.Run(ctx)
@@ -84,4 +79,12 @@ func (a *App) runJob(ctx context.Context, j Job) {
 	}
 	a.Metrics.Jobs.WithLabelValues(j.Name, outcome).Inc()
 	a.Metrics.JobDuration.WithLabelValues(j.Name).Observe(time.Since(start).Seconds())
+	return err
+}
+
+// jobPanicked logs and counts a job run that panicked. The job keeps its
+// schedule.
+func (a *App) jobPanicked(name string, v any, stack []byte) {
+	a.Log.Error("job.panicked", "job", name, "panic", obs.RedactString(fmt.Sprint(v)), "stack", string(stack))
+	a.Metrics.Jobs.WithLabelValues(name, "error").Inc()
 }

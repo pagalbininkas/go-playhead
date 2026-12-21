@@ -6,6 +6,14 @@ generated from Conventional Commits by the release workflow.
 
 ## [Unreleased]
 
+### Changed
+
+- Internal building blocks now come from the shared go-x modules, with no change to the database, the API or the
+  event formats. Edge cases that differ: log lines mask more credential shapes; a background job that panics is
+  logged and counted as an error instead of stopping the server; a new password that is not valid UTF-8, or has
+  unassigned Unicode code points, is refused (existing passwords keep working); and fetching a client metadata
+  document also refuses a few more reserved address ranges.
+
 ## [0.1.9] - 2026-12-20
 
 ### Fixed

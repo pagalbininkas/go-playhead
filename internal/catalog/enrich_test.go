@@ -5,8 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aurimasniekis/go-x/clock"
+
 	"github.com/aurimasniekis/go-playhead/internal/domain"
-	"github.com/aurimasniekis/go-playhead/internal/platform/clock"
 	"github.com/aurimasniekis/go-playhead/internal/spotify"
 )
 

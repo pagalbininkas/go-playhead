@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aurimasniekis/go-x/ratelimit"
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/jsonschema-go/jsonschema"
@@ -34,7 +35,6 @@ import (
 	"github.com/aurimasniekis/go-playhead/internal/audit"
 	"github.com/aurimasniekis/go-playhead/internal/auth"
 	"github.com/aurimasniekis/go-playhead/internal/obs"
-	"github.com/aurimasniekis/go-playhead/internal/platform/ratelimit"
 	"github.com/aurimasniekis/go-playhead/internal/platform/reqmeta"
 )
 
@@ -136,7 +136,7 @@ type Server struct {
 	tools    []*tool
 	dispatch Dispatcher
 	o        Options
-	limiter  *ratelimit.Limiter
+	limiter  *ratelimit.Bucket
 }
 
 type tool struct {
@@ -160,7 +160,8 @@ func New(a *api.API, d Dispatcher, o Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{dispatch: d, o: o, limiter: ratelimit.New(o.CallsPerMinute, o.CallsPerMinute/2, o.Now)}
+	s := &Server{dispatch: d, o: o, limiter: ratelimit.NewBucket(float64(o.CallsPerMinute)/60, max(o.CallsPerMinute/2, 1),
+		ratelimit.WithClock(o.Now), ratelimit.WithMaxKeys(10_000))}
 	for _, op := range a.Ops {
 		if op.MCP == api.MCPNone {
 			continue

@@ -1,31 +1,28 @@
 package auth
 
 import (
-	"crypto/rand"
-	"crypto/subtle"
-	"encoding/base64"
+	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
-	"sync"
 
-	"golang.org/x/crypto/argon2"
+	"github.com/aurimasniekis/go-x/auth/password"
 	"golang.org/x/text/unicode/norm"
 )
 
-// Argon2Params are versioned password hashing parameters.
-type Argon2Params struct {
-	Memory  uint32 // KiB
-	Time    uint32
-	Threads uint8
-	KeyLen  uint32
-	SaltLen uint32
-}
+// hasher makes and verifies argon2id PHC hashes with 64 MiB, 3 passes and 2
+// threads, at most four at a time. Hashes with other parameters are replaced
+// on the next successful login. The length rules are PlayHead's own
+// (NormalizePassword counts bytes), so the hasher's minimum is out of the way.
+var hasher = newHasher()
 
-// CurrentParams are used for new hashes. Hashes with weaker parameters are
-// upgraded transparently on the next successful login.
-var CurrentParams = Argon2Params{Memory: 64 * 1024, Time: 3, Threads: 2, KeyLen: 32, SaltLen: 16}
+func newHasher() *password.Hasher {
+	h, err := password.New(password.WithMinLength(1), password.WithMaxBytes(PasswordMaxBytes), password.WithConcurrency(4))
+	if err != nil {
+		panic(err) // constant options
+	}
+	return h
+}
 
 // PasswordMaxBytes bounds password input; longer input is rejected, never truncated.
 const PasswordMaxBytes = 1024
@@ -34,7 +31,6 @@ const PasswordMaxBytes = 1024
 var (
 	ErrPasswordTooLong = fmt.Errorf("password must be at most %d bytes", PasswordMaxBytes)
 	ErrPasswordInvalid = errors.New("password contains invalid characters")
-	errHashFormat      = errors.New("unrecognized password hash format")
 )
 
 // PasswordTooShortError reports the configured minimum length.
@@ -43,9 +39,6 @@ type PasswordTooShortError struct{ Min int }
 func (e PasswordTooShortError) Error() string {
 	return fmt.Sprintf("password must be at least %d bytes", e.Min)
 }
-
-// hashSem bounds concurrent argon2 computations (64 MiB each).
-var hashSem = make(chan struct{}, 4)
 
 // NormalizePassword applies NFKC and enforces the byte-length bounds. There
 // are no composition rules.
@@ -69,82 +62,26 @@ func HashPassword(pw string, minBytes int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return hashWith(n, CurrentParams, randomBytes(int(CurrentParams.SaltLen))), nil
-}
-
-func randomBytes(n int) []byte {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
+	h, err := hasher.Hash(context.Background(), n)
+	if errors.Is(err, password.ErrInvalidCharacters) {
+		// Invalid UTF-8 or an unassigned code point.
+		return "", ErrPasswordInvalid
 	}
-	return b
-}
-
-func hashWith(pw string, p Argon2Params, salt []byte) string {
-	hashSem <- struct{}{}
-	key := argon2.IDKey([]byte(pw), salt, p.Time, p.Memory, p.Threads, p.KeyLen)
-	<-hashSem
-	enc := base64.RawStdEncoding
-	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
-		argon2.Version, p.Memory, p.Time, p.Threads, enc.EncodeToString(salt), enc.EncodeToString(key))
-}
-
-func parseHash(h string) (Argon2Params, []byte, []byte, error) {
-	parts := strings.Split(h, "$")
-	if len(parts) != 6 || parts[1] != "argon2id" || parts[2] != "v="+strconv.Itoa(argon2.Version) {
-		return Argon2Params{}, nil, nil, errHashFormat
-	}
-	var p Argon2Params
-	var threads uint32
-	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &p.Memory, &p.Time, &threads); err != nil {
-		return p, nil, nil, errHashFormat
-	}
-	if p.Memory < 8*1024 || p.Memory > 1024*1024 || p.Time < 1 || p.Time > 16 || threads < 1 || threads > 16 {
-		return p, nil, nil, errHashFormat
-	}
-	p.Threads = uint8(threads)
-	enc := base64.RawStdEncoding
-	salt, err := enc.DecodeString(parts[4])
-	if err != nil || len(salt) < 8 {
-		return p, nil, nil, errHashFormat
-	}
-	key, err := enc.DecodeString(parts[5])
-	if err != nil || len(key) < 16 {
-		return p, nil, nil, errHashFormat
-	}
-	p.KeyLen = uint32(len(key))
-	p.SaltLen = uint32(len(salt))
-	return p, salt, key, nil
+	return h, err
 }
 
 // VerifyPassword checks pw against hash in constant time. needsRehash is true
-// when the stored parameters are weaker than CurrentParams.
+// when the stored parameters differ from the current ones.
 func VerifyPassword(hash, pw string) (ok, needsRehash bool) {
-	p, salt, key, err := parseHash(hash)
+	ok, needsRehash, err := hasher.Verify(context.Background(), hash, pw)
 	if err != nil {
 		return false, false
 	}
-	n := norm.NFKC.String(pw)
-	if len(n) > PasswordMaxBytes || strings.ContainsRune(n, 0) {
-		return false, false
-	}
-	hashSem <- struct{}{}
-	got := argon2.IDKey([]byte(n), salt, p.Time, p.Memory, p.Threads, p.KeyLen)
-	<-hashSem
-	if subtle.ConstantTimeCompare(got, key) != 1 {
-		return false, false
-	}
-	return true, p.Memory < CurrentParams.Memory || p.Time < CurrentParams.Time || p.KeyLen < CurrentParams.KeyLen
+	return ok, needsRehash
 }
-
-var (
-	dummyOnce sync.Once
-	dummy     string
-)
 
 // VerifyDummy spends the same work as a real verification so response time
 // does not reveal whether an account exists.
 func VerifyDummy(pw string) {
-	dummyOnce.Do(func() { dummy = hashWith("dummy-password-for-timing", CurrentParams, make([]byte, 16)) })
-	_, _ = VerifyPassword(dummy, pw)
+	hasher.VerifyDummy(context.Background(), pw)
 }
